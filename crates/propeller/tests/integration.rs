@@ -1359,3 +1359,140 @@ fn matches_position_line(line: &str) -> bool {
         && left.chars().all(|c| c.is_ascii_digit())
         && (right == "-" || (!right.is_empty() && right.chars().all(|c| c.is_ascii_digit())))
 }
+
+// ── `midi export` CLI command ──────────────────────────────────────────────
+
+const EXPORT_CURRENT_RESPONSE: &str = r#"{"status":"ok","current":{"header":{"bpm":120,"loop_duration":1920},"tracks":[]},"pending":{"header":{"bpm":90,"loop_duration":960},"tracks":[]}}"#;
+
+/// Type 1 SMF of the "current" project in EXPORT_CURRENT_RESPONSE: conductor track only.
+#[rustfmt::skip]
+const EXPORT_CURRENT_TYPE1: &[u8] = &[
+    b'M', b'T', b'h', b'd', 0, 0, 0, 6, 0, 1, 0, 1, 0x01, 0xE0,
+    b'M', b'T', b'r', b'k', 0, 0, 0, 12,
+    0x00, 0xFF, 0x51, 0x03, 0x07, 0xA1, 0x20,
+    0x8F, 0x00, 0xFF, 0x2F, 0x00,
+];
+
+fn run_midi_export(sock: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(propeller_bin())
+        .args(["midi", "export"])
+        .args(args)
+        .env("PROPELLER_SOCK", sock)
+        .output()
+        .expect("run propeller midi export")
+}
+
+/// Exports the *current* project (not the pending one) as Type 1 by default.
+#[test]
+fn midi_export_writes_current_project_as_type1_smf() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let sock = dir.path().join("test.sock");
+    let out = dir.path().join("song.mid");
+    let rx = spawn_cli_mock(&sock, EXPORT_CURRENT_RESPONSE);
+
+    let output = run_midi_export(&sock, &[out.to_str().unwrap()]);
+
+    assert!(
+        output.status.success(),
+        "expected exit 0, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read(&out).unwrap(), EXPORT_CURRENT_TYPE1);
+    let received = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&received).unwrap();
+    assert_eq!(parsed["command"], "project");
+}
+
+#[test]
+fn midi_export_format_0_writes_single_track_smf() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let sock = dir.path().join("test.sock");
+    let out = dir.path().join("song.mid");
+    spawn_cli_mock(&sock, EXPORT_CURRENT_RESPONSE);
+
+    let output = run_midi_export(&sock, &["--format", "0", out.to_str().unwrap()]);
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    #[rustfmt::skip]
+    let expected: &[u8] = &[
+        b'M', b'T', b'h', b'd', 0, 0, 0, 6, 0, 0, 0, 1, 0x01, 0xE0,
+        b'M', b'T', b'r', b'k', 0, 0, 0, 12,
+        0x00, 0xFF, 0x51, 0x03, 0x07, 0xA1, 0x20,
+        0x8F, 0x00, 0xFF, 0x2F, 0x00,
+    ];
+    assert_eq!(std::fs::read(&out).unwrap(), expected);
+}
+
+#[test]
+fn midi_export_refuses_to_overwrite_existing_file_without_force() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let sock = dir.path().join("test.sock");
+    let out = dir.path().join("song.mid");
+    std::fs::write(&out, b"keep me").unwrap();
+    spawn_cli_mock(&sock, EXPORT_CURRENT_RESPONSE);
+
+    let output = run_midi_export(&sock, &[out.to_str().unwrap()]);
+
+    assert!(!output.status.success(), "expected non-zero exit");
+    assert_eq!(std::fs::read(&out).unwrap(), b"keep me");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--force"),
+        "stderr should hint at --force, got: {stderr}"
+    );
+}
+
+#[test]
+fn midi_export_force_overwrites_existing_file() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let sock = dir.path().join("test.sock");
+    let out = dir.path().join("song.mid");
+    std::fs::write(&out, b"old").unwrap();
+    spawn_cli_mock(&sock, EXPORT_CURRENT_RESPONSE);
+
+    let output = run_midi_export(&sock, &["--force", out.to_str().unwrap()]);
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read(&out).unwrap(), EXPORT_CURRENT_TYPE1);
+}
+
+/// Only a pending project is staged -> still "no current project".
+#[test]
+fn midi_export_errors_when_daemon_has_no_current_project() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let sock = dir.path().join("test.sock");
+    let out = dir.path().join("song.mid");
+    spawn_cli_mock(
+        &sock,
+        r#"{"status":"ok","pending":{"header":{"bpm":90,"loop_duration":960},"tracks":[]}}"#,
+    );
+
+    let output = run_midi_export(&sock, &[out.to_str().unwrap()]);
+
+    assert!(!output.status.success(), "expected non-zero exit");
+    assert!(!out.exists(), "no file must be written");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("no current project"), "got: {stderr}");
+}
+
+#[test]
+fn midi_export_errors_when_daemon_not_running() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let sock = dir.path().join("absent.sock");
+    let out = dir.path().join("song.mid");
+
+    let output = run_midi_export(&sock, &[out.to_str().unwrap()]);
+
+    assert!(!output.status.success(), "expected non-zero exit");
+    assert!(!out.exists(), "no file must be written");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("cannot connect"), "got: {stderr}");
+}

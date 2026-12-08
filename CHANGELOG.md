@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.11.1] - 2026-12-08
+
+### Changes
+
+- Added `propeller midi export <filename>`, which writes one loop of the current (playing)
+  project to a Standard MIDI File at 480 PPQN; a staged pending project is ignored.
+- Exports SMF Type 1 by default — a tempo track from the project's BPM plus one track per
+  project track with its name, program change, notes, and pitch bends — or a single merged
+  Type 0 track with `--format 0`.
+- Cut notes that ring past the loop end off at the loop boundary, and ordered note-offs
+  before note-ons on the same tick so re-struck notes aren't swallowed.
+- Made the command refuse to overwrite an existing file unless `--force` is given, and fail
+  cleanly without writing anything when the daemon isn't running or has no current project.
+- Added the `x` key to the interactive console: it prompts for a filename pre-filled with
+  `propeller-<unix-time>.mid` and asks y/n before overwriting an existing file.
+- Documented MIDI export in the README.
+
+---
+
 ## [0.11.0] - 2026-09-20
 
 ### Changes

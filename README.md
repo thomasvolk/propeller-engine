@@ -212,6 +212,27 @@ List all output ports propeller can see:
 propeller midi ports
 ```
 
+### Exporting to a MIDI file
+
+Write the current (playing) project to a Standard MIDI File:
+
+```sh
+propeller midi export song.mid
+```
+
+The file holds exactly one loop (`loop_duration` ticks at 480 PPQN). Notes that would ring past
+the loop end are cut off at the loop end. Only the current project is exported; a staged
+(pending) project is ignored.
+
+By default the file is SMF Type 1: a conductor track with the tempo from the project's BPM,
+then one MIDI track per project track carrying its name, a program change for its instrument,
+its notes, and its pitch bends. `--format 0` writes the same events merged into a single
+track (SMF Type 0).
+
+The command refuses to overwrite an existing file unless `--force` is given. It fails with a
+non-zero exit code, without writing anything, if the daemon isn't running or has no current
+project.
+
 ### Interactive console
 
 ```sh
@@ -228,6 +249,9 @@ refreshed automatically. A help line at the bottom lists the available keys:
 - `m` — cycle the operating mode: `standalone` → `clock` → `sync` → `standalone`
 - `y` — cycle to the next available MIDI sync (input) port
 - `c` — clear the current and pending project immediately, even if the loop is running
+- `x` — export the current project to a MIDI file (SMF Type 1, as `propeller midi export`).
+  Opens an input line pre-filled with `propeller-<unix-time>.mid`; edit it and press `Enter`
+  to export, or `Esc` to cancel. If the file exists, the console asks `y`/`n` before overwriting
 - `q` / `Esc` — close the console; leaves the daemon running
 
 Changing the MIDI port, sync port, or mode takes effect immediately: the console stops and
@@ -606,6 +630,7 @@ PROPELLER_CLOCK_SOCK=/run/user/1000/propeller-clock.sock propeller-clock start
 - **Runtime JSON interface** — load projects, control playback, adjust BPM and mode, and query status over the socket without restarting the engine.
 - **Position query** — `propeller loop position` (with an optional `--poll`) or the `get-position` socket command report the current tick position for driving visual feedback such as step highlighting.
 - **Project state query** — `propeller project get` or the `project` socket command report the active and staged project as complete JSON, without needing to track separately what was last loaded.
+- **MIDI file export** — `propeller midi export <file>` (or `x` in the console) writes one loop of the current project as a Standard MIDI File (Type 1 by default, Type 0 with `--format 0`), including tempo, track names, program changes, notes, and pitch bends.
 - **Project clearing** — `propeller project clear` or the `clear-project` socket command wipe the active and pending project and stop the loop immediately, even mid-performance while the loop is running.
 - **Operating modes** — `standalone`, `clock`, and `sync` modes are supported. `standalone` and `clock` are switchable at runtime via `set-mode`; `sync` requires `--sync` at daemon startup.
 - **Sync-mode clock forwarding** — while following an external MIDI clock, propeller relays it (Start, Stop, Continue, Song Position Pointer, and Timing Clock) back out to its own output port so downstream devices chained off that port also stay in sync; on by default in sync mode, disable with `--no-clock-forward`.

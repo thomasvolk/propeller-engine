@@ -25,8 +25,7 @@ use crate::midi_port;
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
 const RESTART_TIMEOUT: Duration = Duration::from_secs(10);
 
-const HELP_LINE: &str =
-    "d start/stop daemon   o midi port   m mode   y sync port   c clear project   q/Esc quit";
+const HELP_LINE: &str = "d start/stop daemon   o midi port   m mode   y sync port   c clear project   x export midi   q/Esc quit";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -100,6 +99,28 @@ impl PortPicker {
     }
 }
 
+/// The console's `x` (export to MIDI file) interaction.
+#[derive(Debug, PartialEq, Eq)]
+enum ExportState {
+    Idle,
+    /// Editing the target filename.
+    Prompt {
+        input: String,
+    },
+    /// The target exists; waiting for y/n.
+    ConfirmOverwrite {
+        path: PathBuf,
+    },
+}
+
+fn default_export_name() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("propeller-{secs}.mid")
+}
+
 struct Console {
     sock_path: PathBuf,
     daemon_running: bool,
@@ -110,6 +131,9 @@ struct Console {
     bpm: Option<u32>,
     sync_clock_state: Option<String>,
     error_message: Option<String>,
+    /// Non-error feedback (e.g. a finished export), shown where errors are.
+    notice: Option<String>,
+    export: ExportState,
 }
 
 impl Console {
@@ -266,6 +290,73 @@ impl Console {
         }
     }
 
+    fn start_export(&mut self) {
+        self.notice = None;
+        self.error_message = None;
+        self.export = ExportState::Prompt {
+            input: default_export_name(),
+        };
+    }
+
+    /// Handles a key press while the export prompt or overwrite confirmation is open.
+    fn export_key(&mut self, key: KeyCode) {
+        match &mut self.export {
+            ExportState::Idle => {}
+            ExportState::Prompt { input } => match key {
+                KeyCode::Char(c) => input.push(c),
+                KeyCode::Backspace => {
+                    input.pop();
+                }
+                KeyCode::Esc => self.export = ExportState::Idle,
+                KeyCode::Enter => {
+                    let path = PathBuf::from(input.as_str());
+                    self.export = ExportState::Idle;
+                    self.run_export(path, false);
+                }
+                _ => {}
+            },
+            ExportState::ConfirmOverwrite { path } => match key {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    let path = std::mem::take(path);
+                    self.export = ExportState::Idle;
+                    self.run_export(path, true);
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    self.export = ExportState::Idle;
+                }
+                _ => {}
+            },
+        }
+    }
+
+    fn run_export(&mut self, path: PathBuf, force: bool) {
+        use crate::midi_export::{self, ExportFailure, Format};
+        match midi_export::export_current(&self.sock_path, &path, Format::Type1, force) {
+            Ok(()) => {
+                self.error_message = None;
+                self.notice = Some(format!("exported to {}", path.display()));
+            }
+            Err(e) => {
+                self.notice = None;
+                self.error_message = Some(match e {
+                    ExportFailure::Client(ClientError::Connect(_)) => {
+                        "daemon not running".to_string()
+                    }
+                    ExportFailure::Client(ClientError::Daemon { message })
+                    | ExportFailure::Client(ClientError::Input(message)) => message,
+                    ExportFailure::NoCurrentProject => "no current project to export".to_string(),
+                    ExportFailure::Encode(e) => e.0,
+                    ExportFailure::Write(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        self.error_message = None;
+                        self.export = ExportState::ConfirmOverwrite { path };
+                        return;
+                    }
+                    ExportFailure::Write(e) => format!("cannot write {}: {e}", path.display()),
+                });
+            }
+        }
+    }
+
     fn cycle_output_port(&mut self) {
         self.output_port.advance();
         self.apply_if_running();
@@ -334,6 +425,8 @@ fn event_loop(
         bpm: None,
         sync_clock_state: None,
         error_message: None,
+        notice: None,
+        export: ExportState::Idle,
     };
 
     console.refresh_from_status();
@@ -349,8 +442,13 @@ fn event_loop(
             && let Event::Key(key) = event::read()?
             && key.kind == KeyEventKind::Press
         {
+            if console.export != ExportState::Idle {
+                console.export_key(key.code);
+                continue;
+            }
             match key.code {
                 KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
+                KeyCode::Char('x') => console.start_export(),
                 KeyCode::Char('d') => console.toggle_daemon(),
                 KeyCode::Char('o') => console.cycle_output_port(),
                 KeyCode::Char('m') => console.cycle_mode(),
@@ -420,11 +518,33 @@ fn draw(f: &mut Frame, console: &Console) {
         rows[1],
     );
 
-    if let Some(msg) = console.error_message.as_deref() {
+    match &console.export {
+        ExportState::Prompt { input } => f.render_widget(
+            Paragraph::new(format!("export to: {input}_   (Enter export, Esc cancel)"))
+                .alignment(Alignment::Center)
+                .style(Style::default().fg(Color::Yellow)),
+            rows[2],
+        ),
+        ExportState::ConfirmOverwrite { path } => f.render_widget(
+            Paragraph::new(format!("{} exists, overwrite? (y/n)", path.display()))
+                .alignment(Alignment::Center)
+                .style(Style::default().fg(Color::Yellow)),
+            rows[2],
+        ),
+        ExportState::Idle => {}
+    }
+
+    // While exporting, the export line above occupies the message row.
+    let message = match (&console.export, &console.notice, &console.error_message) {
+        (ExportState::Idle, Some(notice), _) => Some((notice.as_str(), Color::Green)),
+        (ExportState::Idle, None, Some(err)) => Some((err.as_str(), Color::Red)),
+        _ => None,
+    };
+    if let Some((msg, color)) = message {
         f.render_widget(
             Paragraph::new(msg)
                 .alignment(Alignment::Center)
-                .style(Style::default().fg(Color::Red)),
+                .style(Style::default().fg(color)),
             rows[2],
         );
     }
@@ -435,4 +555,168 @@ fn draw(f: &mut Frame, console: &Console) {
             .style(Style::default().fg(Color::DarkGray)),
         rows[4],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_console(sock_path: &Path) -> Console {
+        Console {
+            sock_path: sock_path.to_path_buf(),
+            daemon_running: true,
+            mode: Mode::Standalone,
+            output_port: PortPicker::new(vec![], "default (virtual)"),
+            sync_port: PortPicker::new(vec![], "none chosen"),
+            clock_state: "?".to_string(),
+            bpm: None,
+            sync_clock_state: None,
+            error_message: None,
+            notice: None,
+            export: ExportState::Idle,
+        }
+    }
+
+    const CURRENT_RESPONSE: &str =
+        r#"{"status":"ok","current":{"header":{"bpm":120,"loop_duration":1920},"tracks":[]}}"#;
+
+    #[rustfmt::skip]
+    const CURRENT_TYPE1: &[u8] = &[
+        b'M', b'T', b'h', b'd', 0, 0, 0, 6, 0, 1, 0, 1, 0x01, 0xE0,
+        b'M', b'T', b'r', b'k', 0, 0, 0, 12,
+        0x00, 0xFF, 0x51, 0x03, 0x07, 0xA1, 0x20,
+        0x8F, 0x00, 0xFF, 0x2F, 0x00,
+    ];
+
+    /// Mock daemon: answers every connection with `response`.
+    fn spawn_mock_daemon(sock_path: &Path, response: &'static str) {
+        let listener = std::os::unix::net::UnixListener::bind(sock_path).unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                stream
+                    .write_all(format!("{response}\n").as_bytes())
+                    .unwrap();
+            }
+        });
+    }
+
+    /// Replaces the prompt's text with `path` and presses Enter.
+    fn submit_prompt(console: &mut Console, path: &Path) {
+        while matches!(&console.export, ExportState::Prompt { input } if !input.is_empty()) {
+            console.export_key(KeyCode::Backspace);
+        }
+        for c in path.to_str().unwrap().chars() {
+            console.export_key(KeyCode::Char(c));
+        }
+        console.export_key(KeyCode::Enter);
+    }
+
+    #[test]
+    fn submitting_prompt_exports_current_project_and_closes_prompt() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let sock = dir.path().join("d.sock");
+        let out = dir.path().join("song.mid");
+        spawn_mock_daemon(&sock, CURRENT_RESPONSE);
+        let mut console = test_console(&sock);
+
+        console.start_export();
+        submit_prompt(&mut console, &out);
+
+        assert_eq!(std::fs::read(&out).unwrap(), CURRENT_TYPE1);
+        assert_eq!(console.export, ExportState::Idle);
+        assert!(console.error_message.is_none());
+        assert!(console.notice.as_deref().unwrap().contains("song.mid"));
+    }
+
+    #[test]
+    fn existing_target_asks_for_confirmation_and_n_keeps_the_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let sock = dir.path().join("d.sock");
+        let out = dir.path().join("song.mid");
+        std::fs::write(&out, b"keep me").unwrap();
+        spawn_mock_daemon(&sock, CURRENT_RESPONSE);
+        let mut console = test_console(&sock);
+
+        console.start_export();
+        submit_prompt(&mut console, &out);
+        assert_eq!(
+            console.export,
+            ExportState::ConfirmOverwrite { path: out.clone() }
+        );
+        assert!(console.error_message.is_none());
+
+        console.export_key(KeyCode::Char('n'));
+
+        assert_eq!(console.export, ExportState::Idle);
+        assert_eq!(std::fs::read(&out).unwrap(), b"keep me");
+    }
+
+    #[test]
+    fn confirming_overwrite_with_y_replaces_the_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let sock = dir.path().join("d.sock");
+        let out = dir.path().join("song.mid");
+        std::fs::write(&out, b"old").unwrap();
+        spawn_mock_daemon(&sock, CURRENT_RESPONSE);
+        let mut console = test_console(&sock);
+
+        console.start_export();
+        submit_prompt(&mut console, &out);
+        console.export_key(KeyCode::Char('y'));
+
+        assert_eq!(console.export, ExportState::Idle);
+        assert_eq!(std::fs::read(&out).unwrap(), CURRENT_TYPE1);
+    }
+
+    #[test]
+    fn no_current_project_shows_error_and_writes_nothing() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let sock = dir.path().join("d.sock");
+        let out = dir.path().join("song.mid");
+        spawn_mock_daemon(&sock, r#"{"status":"ok"}"#);
+        let mut console = test_console(&sock);
+
+        console.start_export();
+        submit_prompt(&mut console, &out);
+
+        assert_eq!(console.export, ExportState::Idle);
+        assert!(!out.exists());
+        assert!(
+            console
+                .error_message
+                .as_deref()
+                .unwrap()
+                .contains("no current project")
+        );
+    }
+
+    #[test]
+    fn esc_cancels_the_prompt_without_exporting() {
+        let mut console = test_console(Path::new("/nonexistent.sock"));
+
+        console.start_export();
+        console.export_key(KeyCode::Esc);
+
+        assert_eq!(console.export, ExportState::Idle);
+        assert!(console.error_message.is_none() && console.notice.is_none());
+    }
+
+    #[test]
+    fn start_export_opens_prompt_prefilled_with_timestamped_default_name() {
+        let mut console = test_console(Path::new("/nonexistent.sock"));
+
+        console.start_export();
+
+        let ExportState::Prompt { input } = &console.export else {
+            panic!("expected prompt state");
+        };
+        let stamp = input
+            .strip_prefix("propeller-")
+            .and_then(|s| s.strip_suffix(".mid"))
+            .unwrap_or_else(|| panic!("unexpected default name {input:?}"));
+        assert!(!stamp.is_empty() && stamp.chars().all(|c| c.is_ascii_digit()));
+    }
 }

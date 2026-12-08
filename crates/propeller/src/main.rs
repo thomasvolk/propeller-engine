@@ -8,6 +8,7 @@ mod ipc;
 mod logger;
 mod loop_engine;
 mod midi_clock;
+mod midi_export;
 mod midi_port;
 mod socket_path;
 mod tui;
@@ -112,6 +113,17 @@ enum LoopCommand {
 enum MidiCommand {
     /// List all available MIDI output ports
     Ports,
+    /// Export the current project (one loop) to a Standard MIDI File
+    Export {
+        /// Path of the .mid file to write
+        filename: PathBuf,
+        /// SMF format: 1 = conductor track + one track per project track, 0 = single merged track
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(0..=1))]
+        format: u8,
+        /// Overwrite the file if it already exists
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 fn main() {
@@ -137,6 +149,11 @@ fn main() {
         },
         Commands::Midi { command } => match command {
             MidiCommand::Ports => cmd_midi_ports(),
+            MidiCommand::Export {
+                filename,
+                format,
+                force,
+            } => cmd_midi_export(filename, format, force),
         },
         Commands::Console => cmd_console(),
         Commands::DaemonRun {
@@ -391,6 +408,36 @@ fn cmd_project_get() {
     match client::send_command(&sock_path, serde_json::json!({"command": "project"})) {
         Ok(response) => println!("{}", client::format_project_get_output(&response)),
         Err(e) => handle_client_error(e, &sock_path),
+    }
+}
+
+fn cmd_midi_export(filename: PathBuf, format: u8, force: bool) {
+    use midi_export::ExportFailure;
+    let sock_path = socket_path::resolve();
+    let format = if format == 0 {
+        midi_export::Format::Type0
+    } else {
+        midi_export::Format::Type1
+    };
+    match midi_export::export_current(&sock_path, &filename, format, force) {
+        Ok(()) => {}
+        Err(ExportFailure::Client(e)) => handle_client_error(e, &sock_path),
+        Err(ExportFailure::NoCurrentProject) => {
+            eprintln!("propeller: no current project to export");
+            std::process::exit(1);
+        }
+        Err(ExportFailure::Encode(e)) => {
+            eprintln!("propeller: {}", e.0);
+            std::process::exit(1);
+        }
+        Err(ExportFailure::Write(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            eprintln!("propeller: {filename:?} already exists; use --force to overwrite");
+            std::process::exit(1);
+        }
+        Err(ExportFailure::Write(e)) => {
+            eprintln!("propeller: cannot write {filename:?}: {e}");
+            std::process::exit(1);
+        }
     }
 }
 
